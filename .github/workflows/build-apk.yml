@@ -1,0 +1,53 @@
+name: Build Glyph Bot APK
+
+on:
+  push:
+  workflow_dispatch:   # lets you press "Run workflow" by hand on GitHub
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Get Nothing Glyph SDK (if not already in app/libs)
+        run: |
+          mkdir -p app/libs
+          if ls app/libs/*.aar >/dev/null 2>&1; then
+            echo "Using the .aar already in app/libs:"; ls app/libs/*.aar
+            exit 0
+          fi
+          git clone --depth 1 https://github.com/Nothing-Developer-Programme/Glyph-Developer-Kit /tmp/gdk
+          AAR=$(find /tmp/gdk -name "*.aar" | sort | tail -n 1)
+          if [ -z "$AAR" ]; then
+            echo "No .aar in Glyph-Developer-Kit, trying GlyphMatrix-Developer-Kit"
+            git clone --depth 1 https://github.com/Nothing-Developer-Programme/GlyphMatrix-Developer-Kit /tmp/gmdk
+            AAR=$(find /tmp/gmdk -name "*.aar" | sort | tail -n 1)
+          fi
+          if [ -z "$AAR" ]; then
+            echo "::error::Could not find the Glyph SDK .aar. Download it yourself and upload it to app/libs/"
+            exit 1
+          fi
+          echo "Using SDK: $AAR"
+          cp "$AAR" app/libs/
+
+      - name: Build the APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: GlyphBot-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
