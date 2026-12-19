@@ -2,7 +2,9 @@ package com.glyphbot
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.speech.RecognizerIntent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.BatteryManager
@@ -21,6 +23,12 @@ import kotlin.random.Random
 class MainActivity : Activity(), Robot {
 
     private enum class LightMode { TALK, ON, SHOW }
+
+    companion object {
+        private const val REQ_MIC = 1
+        private const val REQ_MIC_TALK = 3
+        private const val REQ_TALK = 2
+    }
 
     private lateinit var face: RobotFaceView
     private lateinit var status: TextView
@@ -111,6 +119,16 @@ class MainActivity : Activity(), Robot {
             text = "WAKE UP"; textSize = 18f
             setOnClickListener { if (ears.enabled) sleep() else wakeUp(greet = true) }
         }
+        val talkButton = Button(this).apply {
+            text = "🎤 TAP TO TALK"; textSize = 16f
+            setOnClickListener { tapToTalk() }
+        }
+        val buttonRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(16), dp(8), dp(16), dp(24))
+            addView(listenButton, LinearLayout.LayoutParams(0, dp(72), 1f).apply { marginEnd = dp(8) })
+            addView(talkButton, LinearLayout.LayoutParams(0, dp(72), 1f))
+        }
 
         val typeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -125,30 +143,59 @@ class MainActivity : Activity(), Robot {
             addView(status)
             addView(heardText)
             addView(typeRow)
-            addView(listenButton, LinearLayout.LayoutParams(-1, dp(72)).apply {
-                setMargins(dp(16), dp(8), dp(16), dp(24))
-            })
+            addView(buttonRow)
         })
+    }
+
+    /** Backup: Google's own "speak now" popup. Works even when continuous listening doesn't. */
+    private fun tapToTalk() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC_TALK)
+            return
+        }
+        ears.pause()
+        voice.shutUp()
+        try {
+            startActivityForResult(ears.intent().putExtra(RecognizerIntent.EXTRA_PROMPT, "Talk to Glyph Bot"), REQ_TALK)
+        } catch (t: Throwable) {
+            status.text = "NO SPEECH APP FOUND. INSTALL/ENABLE THE GOOGLE APP"
+            if (ears.enabled) ears.resume()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_TALK) return
+        val heard = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS).orEmpty()
+        if (resultCode == RESULT_OK && heard.isNotEmpty()) handleHeard(heard)
+        else status.text = "DIDN'T CATCH THAT. TRY AGAIN"
+        if (ears.enabled && face.mood != RobotFaceView.Mood.TALKING) ears.resume()
     }
 
     // ---------------------------------------------------------------- listening
 
     private fun wakeUp(greet: Boolean) {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
             return
         }
         sleepWhenDone = false
         ears.start()
-        face.mood = RobotFaceView.Mood.LISTENING
+        if (!ears.enabled) return   // no speech service: status already explains, TAP TO TALK / typing still work
         listenButton.text = "SLEEP"
+        // Coming back from the TAP TO TALK popup while the robot is answering: wait until it's done.
+        if (face.mood == RobotFaceView.Mood.TALKING) { ears.pause(); return }
+        face.mood = RobotFaceView.Mood.LISTENING
         if (greet) say("ROBOT ONLINE.", "SAY HELP TO HEAR MY COMMANDS.")
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, perms, results)
-        if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) wakeUp(greet = true)
-        else status.text = "I NEED MICROPHONE PERMISSION"
+        if (results.firstOrNull() != PackageManager.PERMISSION_GRANTED) {
+            status.text = "I NEED MICROPHONE PERMISSION"; return
+        }
+        if (code == REQ_MIC_TALK) tapToTalk() else wakeUp(greet = true)
     }
 
     private fun handleHeard(heard: List<String>) {
@@ -173,7 +220,11 @@ class MainActivity : Activity(), Robot {
         main.postDelayed({ if (lightMode == LightMode.TALK) glyph.bar(1) }, 120)
     }
 
+    /** Safety net: if the voice engine never reports "done", don't stay deaf forever. */
+    private val unstick = Runnable { if (ears.isPaused) onDoneTalking() }
+
     private fun onDoneTalking() {
+        main.removeCallbacks(unstick)
         if (countdownRunning) {
             countdownRunning = false
             main.postDelayed({ lightMode = LightMode.TALK; glyph.off() }, 2500)
@@ -197,6 +248,8 @@ class MainActivity : Activity(), Robot {
         ears.pause()   // don't hear ourselves
         face.mood = RobotFaceView.Mood.TALKING
         lines.forEachIndexed { i, line -> voice.say(line, interrupt = i == 0) }
+        main.removeCallbacks(unstick)
+        main.postDelayed(unstick, 5000L + lines.sumOf { it.length } * 150L)
     }
 
     override fun lightsOn() { lightMode = LightMode.ON; glyph.allOn() }
@@ -225,6 +278,8 @@ class MainActivity : Activity(), Robot {
         voice.say("COUNTDOWN INITIATED.", interrupt = true)
         for (n in GlyphLights.LED_COUNT downTo 1) voice.say("$n", id = "count_$n")
         voice.say("LIFTOFF!", id = "liftoff")
+        main.removeCallbacks(unstick)
+        main.postDelayed(unstick, 20000L)
     }
 
     override fun sleep() {
