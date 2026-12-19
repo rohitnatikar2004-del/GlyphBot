@@ -1,0 +1,238 @@
+package com.glyphbot
+
+import android.Manifest
+import android.app.Activity
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.os.BatteryManager
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
+import kotlin.random.Random
+
+class MainActivity : Activity(), Robot {
+
+    private enum class LightMode { TALK, ON, SHOW }
+
+    private lateinit var face: RobotFaceView
+    private lateinit var status: TextView
+    private lateinit var heardText: TextView
+    private lateinit var listenButton: Button
+
+    private lateinit var glyph: GlyphLights
+    private lateinit var voice: RobotVoice
+    private lateinit var ears: RobotEars
+    private lateinit var brain: Brain
+
+    private val main = Handler(Looper.getMainLooper())
+    private var lightMode = LightMode.TALK
+    private var countdownRunning = false
+    private var sleepWhenDone = false
+    private var wasListening = false
+
+    // ---------------------------------------------------------------- setup
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        buildScreen()
+
+        glyph = GlyphLights(this).apply { onChange = { face.setLeds(it) } }
+        glyph.start()
+
+        voice = RobotVoice(
+            this,
+            onLineStart = ::onLineStart,
+            onWord = ::onWord,
+            onAllDone = ::onDoneTalking,
+        )
+        ears = RobotEars(
+            this,
+            onHeard = ::handleHeard,
+            onStatus = { status.text = it },
+        )
+        brain = Brain(this)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (wasListening) wakeUp(greet = false)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        wasListening = ears.enabled
+        ears.stop()
+        voice.shutUp()
+        glyph.off()
+    }
+
+    override fun onDestroy() {
+        ears.destroy()
+        voice.shutdown()
+        glyph.stop()
+        super.onDestroy()
+    }
+
+    private fun buildScreen() {
+        val mono = Typeface.MONOSPACE
+        fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+        face = RobotFaceView(this)
+        status = TextView(this).apply {
+            text = "SLEEPING"; setTextColor(Color.rgb(215, 25, 33)); typeface = mono
+            textSize = 16f; gravity = Gravity.CENTER
+        }
+        heardText = TextView(this).apply {
+            text = "TAP WAKE UP, THEN SAY \"HELLO\""; setTextColor(Color.LTGRAY); typeface = mono
+            textSize = 14f; gravity = Gravity.CENTER; setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val input = EditText(this).apply {
+            hint = "or type a command"; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
+            typeface = mono; isSingleLine = true; imeOptions = EditorInfo.IME_ACTION_SEND
+        }
+        val send = Button(this).apply { text = "SEND" }
+        val sendTyped = {
+            val t = input.text.toString().trim()
+            if (t.isNotEmpty()) { handleHeard(listOf(t)); input.setText("") }
+        }
+        send.setOnClickListener { sendTyped() }
+        input.setOnEditorActionListener { _, _, _ -> sendTyped(); true }
+
+        listenButton = Button(this).apply {
+            text = "WAKE UP"; textSize = 18f
+            setOnClickListener { if (ears.enabled) sleep() else wakeUp(greet = true) }
+        }
+
+        val typeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(16), 0, dp(16), 0)
+            addView(input, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(send)
+        }
+        setContentView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            addView(face, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(status)
+            addView(heardText)
+            addView(typeRow)
+            addView(listenButton, LinearLayout.LayoutParams(-1, dp(72)).apply {
+                setMargins(dp(16), dp(8), dp(16), dp(24))
+            })
+        })
+    }
+
+    // ---------------------------------------------------------------- listening
+
+    private fun wakeUp(greet: Boolean) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+            return
+        }
+        sleepWhenDone = false
+        ears.start()
+        face.mood = RobotFaceView.Mood.LISTENING
+        listenButton.text = "SLEEP"
+        if (greet) say("ROBOT ONLINE.", "SAY HELP TO HEAR MY COMMANDS.")
+    }
+
+    override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(code, perms, results)
+        if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) wakeUp(greet = true)
+        else status.text = "I NEED MICROPHONE PERMISSION"
+    }
+
+    private fun handleHeard(heard: List<String>) {
+        heardText.text = "YOU: " + heard.first()
+        val keyword = brain.think(heard)
+        status.text = if (keyword != null) "KEYWORD: ${keyword.uppercase()}" else "?? UNKNOWN. SAY \"HELP\""
+    }
+
+    // ---------------------------------------------------------------- talking + lights
+
+    private fun onLineStart(id: String) {
+        when {
+            id.startsWith("count_") -> glyph.bar(id.removePrefix("count_").toInt())
+            id == "liftoff" -> glyph.breathe(cycles = 2)
+        }
+    }
+
+    /** Called on every spoken word: flash a random "mouth" level on the LEDs. */
+    private fun onWord() {
+        if (lightMode != LightMode.TALK) return
+        glyph.bar(Random.nextInt(2, GlyphLights.LED_COUNT + 1))
+        main.postDelayed({ if (lightMode == LightMode.TALK) glyph.bar(1) }, 120)
+    }
+
+    private fun onDoneTalking() {
+        if (countdownRunning) {
+            countdownRunning = false
+            main.postDelayed({ lightMode = LightMode.TALK; glyph.off() }, 2500)
+        } else if (lightMode == LightMode.TALK) {
+            glyph.off()
+        }
+        if (sleepWhenDone) {
+            sleepWhenDone = false
+            ears.stop()
+            face.mood = RobotFaceView.Mood.SLEEPING
+            listenButton.text = "WAKE UP"
+            return
+        }
+        face.mood = if (ears.enabled) RobotFaceView.Mood.LISTENING else RobotFaceView.Mood.SLEEPING
+        ears.resume()
+    }
+
+    // ---------------------------------------------------------------- Robot (used by Brain)
+
+    override fun say(vararg lines: String) {
+        ears.pause()   // don't hear ourselves
+        face.mood = RobotFaceView.Mood.TALKING
+        lines.forEachIndexed { i, line -> voice.say(line, interrupt = i == 0) }
+    }
+
+    override fun lightsOn() { lightMode = LightMode.ON; glyph.allOn() }
+
+    override fun lightsOff() { lightMode = LightMode.TALK; glyph.off() }
+
+    override fun dance() {
+        lightMode = LightMode.SHOW
+        say("INITIATING DANCE PROTOCOL.", "BEEP BOOP. BEEP BOOP.", "DANCE COMPLETE.")
+        val steps = listOf(
+            listOf(0), listOf(1), listOf(2), listOf(3), listOf(4), listOf(5),
+            listOf(4), listOf(3), listOf(2), listOf(1), listOf(0),
+            listOf(0, 2, 4), listOf(1, 3, 5), listOf(0, 2, 4), listOf(1, 3, 5),
+            listOf(2, 3), listOf(1, 2, 3, 4), listOf(0, 1, 2, 3, 4, 5), listOf(), listOf(0, 1, 2, 3, 4, 5), listOf(),
+        )
+        steps.forEachIndexed { i, leds -> main.postDelayed({ glyph.show(leds) }, i * 160L) }
+        main.postDelayed({ lightMode = LightMode.TALK; glyph.off() }, steps.size * 160L + 100)
+    }
+
+    override fun countdown() {
+        lightMode = LightMode.SHOW
+        countdownRunning = true
+        ears.pause()
+        face.mood = RobotFaceView.Mood.TALKING
+        glyph.allOn()
+        voice.say("COUNTDOWN INITIATED.", interrupt = true)
+        for (n in GlyphLights.LED_COUNT downTo 1) voice.say("$n", id = "count_$n")
+        voice.say("LIFTOFF!", id = "liftoff")
+    }
+
+    override fun sleep() {
+        if (!ears.enabled) { say("I AM ALREADY ASLEEP."); return }
+        sleepWhenDone = true
+        say("POWERING DOWN.", "GOODBYE, HUMAN.")
+    }
+
+    override fun batteryPercent(): Int =
+        getSystemService(BatteryManager::class.java).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+}
